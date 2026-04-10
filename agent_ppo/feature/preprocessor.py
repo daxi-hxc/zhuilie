@@ -7,28 +7,20 @@
 Author: Tencent AI Arena Authors
 
 Feature preprocessor and reward design for Gorge Chase PPO.
-峡谷追猎 PPO 特征预处理与奖励设计。
+已优化：引入了闪现激励、Buff奖励以及防原地踏步逻辑。
 """
 
 import numpy as np
 
-# Map size / 地图尺寸（128×128）
+# Map size / 地图尺寸
 MAP_SIZE = 128.0
-# Max monster speed / 最大怪物速度
 MAX_MONSTER_SPEED = 5.0
-# Max distance bucket / 距离桶最大值
 MAX_DIST_BUCKET = 5.0
-# Max flash cooldown / 最大闪现冷却步数
 MAX_FLASH_CD = 2000.0
-# Max buff duration / buff最大持续时间
 MAX_BUFF_DURATION = 50.0
 
 
 def _norm(v, v_max, v_min=0.0):
-    """Normalize value to [0, 1].
-
-    将值归一化到 [0, 1]。
-    """
     v = float(np.clip(v, v_min, v_max))
     return (v - v_min) / (v_max - v_min) if (v_max - v_min) > 1e-6 else 0.0
 
@@ -41,12 +33,11 @@ class Preprocessor:
         self.step_no = 0
         self.max_step = 200
         self.last_min_monster_dist_norm = 0.5
+        # === 新增：用于计算位移和状态变化的持久变量 ===
+        self.last_hero_pos = None  # 上一帧的位置
+        self.last_flash_cd = 0.0  # 上一帧的闪现冷却
 
     def feature_process(self, env_obs, last_action):
-        """Process env_obs into feature vector, legal_action mask, and reward.
-
-        将 env_obs 转换为特征向量、合法动作掩码和即时奖励。
-        """
         observation = env_obs["observation"]
         frame_state = observation["frame_state"]
         env_info = observation["env_info"]
@@ -56,19 +47,25 @@ class Preprocessor:
         self.step_no = observation["step_no"]
         self.max_step = env_info.get("max_step", 200)
 
-        # Hero self features (4D) / 英雄自身特征
+        # Hero self features (4D)
         hero = frame_state["heroes"]
         hero_pos = hero["pos"]
         hero_x_norm = _norm(hero_pos["x"], MAP_SIZE)
         hero_z_norm = _norm(hero_pos["z"], MAP_SIZE)
-        flash_cd_norm = _norm(hero["flash_cooldown"], MAX_FLASH_CD)
-        buff_remain_norm = _norm(hero["buff_remaining_time"], MAX_BUFF_DURATION)
+
+        raw_flash_cd = hero["flash_cooldown"]
+        flash_cd_norm = _norm(raw_flash_cd, MAX_FLASH_CD)
+
+        raw_buff_time = hero["buff_remaining_time"]
+        buff_remain_norm = _norm(raw_buff_time, MAX_BUFF_DURATION)
 
         hero_feat = np.array([hero_x_norm, hero_z_norm, flash_cd_norm, buff_remain_norm], dtype=np.float32)
 
-        # Monster features (5D x 2) / 怪物特征
+        # Monster features (5D x 2)
         monsters = frame_state.get("monsters", [])
         monster_feats = []
+        cur_min_dist_norm = 1.0  # 记录当前最近怪物距离
+
         for i in range(2):
             if i < len(monsters):
                 m = monsters[i]
@@ -78,22 +75,17 @@ class Preprocessor:
                     m_x_norm = _norm(m_pos["x"], MAP_SIZE)
                     m_z_norm = _norm(m_pos["z"], MAP_SIZE)
                     m_speed_norm = _norm(m.get("speed", 1), MAX_MONSTER_SPEED)
-
-                    # Euclidean distance / 欧式距离
                     raw_dist = np.sqrt((hero_pos["x"] - m_pos["x"]) ** 2 + (hero_pos["z"] - m_pos["z"]) ** 2)
                     dist_norm = _norm(raw_dist, MAP_SIZE * 1.41)
+                    cur_min_dist_norm = min(cur_min_dist_norm, dist_norm)
                 else:
-                    m_x_norm = 0.0
-                    m_z_norm = 0.0
-                    m_speed_norm = 0.0
-                    dist_norm = 1.0
+                    m_x_norm, m_z_norm, m_speed_norm, dist_norm = 0.0, 0.0, 0.0, 1.0
                 monster_feats.append(
-                    np.array([is_in_view, m_x_norm, m_z_norm, m_speed_norm, dist_norm], dtype=np.float32)
-                )
+                    np.array([is_in_view, m_x_norm, m_z_norm, m_speed_norm, dist_norm], dtype=np.float32))
             else:
                 monster_feats.append(np.zeros(5, dtype=np.float32))
 
-        # Local map features (16D) / 局部地图特征
+        # Local map features (16D)
         map_feat = np.zeros(16, dtype=np.float32)
         if map_info is not None and len(map_info) >= 13:
             center = len(map_info) // 2
@@ -104,47 +96,60 @@ class Preprocessor:
                         map_feat[flat_idx] = float(map_info[row][col] != 0)
                     flat_idx += 1
 
-        # Legal action mask (8D) / 合法动作掩码
+        # Legal action mask (8D)
         legal_action = [1] * 8
         if isinstance(legal_act_raw, list) and legal_act_raw:
-            if isinstance(legal_act_raw[0], bool):
-                for j in range(min(8, len(legal_act_raw))):
-                    legal_action[j] = int(legal_act_raw[j])
-            else:
-                valid_set = {int(a) for a in legal_act_raw if int(a) < 8}
-                legal_action = [1 if j in valid_set else 0 for j in range(8)]
+            valid_set = {int(a) for a in legal_act_raw if int(a) < 8}
+            legal_action = [1 if j in valid_set else 0 for j in range(8)]
+        if sum(legal_action) == 0: legal_action = [1] * 8
 
-        if sum(legal_action) == 0:
-            legal_action = [1] * 8
-
-        # Progress features (2D) / 进度特征
+        # Progress features (2D)
         step_norm = _norm(self.step_no, self.max_step)
-        survival_ratio = step_norm
-        progress_feat = np.array([step_norm, survival_ratio], dtype=np.float32)
+        progress_feat = np.array([step_norm, step_norm], dtype=np.float32)
 
-        # Concatenate features / 拼接特征
         feature = np.concatenate(
-            [
-                hero_feat,
-                monster_feats[0],
-                monster_feats[1],
-                map_feat,
-                np.array(legal_action, dtype=np.float32),
-                progress_feat,
-            ]
-        )
+            [hero_feat, monster_feats[0], monster_feats[1], map_feat, np.array(legal_action, dtype=np.float32),
+             progress_feat])
 
-        # Step reward / 即时奖励
-        cur_min_dist_norm = 1.0
-        for m_feat in monster_feats:
-            if m_feat[0] > 0:
-                cur_min_dist_norm = min(cur_min_dist_norm, m_feat[4])
+        # ==================== 核心优化：奖励设计 ====================
 
-        survive_reward = 0.01
+        # 1. 基础生存奖励（微调至0.02，增强对局内的即时反馈）
+        reward_val = 0.02
+
+        # 2. 距离塑形：远离怪物奖励，靠近惩罚
         dist_shaping = 0.1 * (cur_min_dist_norm - self.last_min_monster_dist_norm)
+        reward_val += dist_shaping
 
+        # 3. 闪现支持逻辑：防止乱闪，仅在危险时鼓励闪现
+        flash_reward = 0.0
+        if raw_flash_cd > self.last_flash_cd:  # 说明这一帧发动了闪现（CD重置了）
+            # 如果闪现时怪物离得很近（<0.2），说明是有效逃生，给大奖
+            if cur_min_dist_norm < 0.2:
+                flash_reward = 0.5
+                # 如果闪现时怪物很远，说明在赶路，给小惩罚防止浪费技能
+            else:
+                flash_reward = -0.1
+        reward_val += flash_reward
+
+        # 4. Buff 使用奖励：鼓励保持 Buff 状态
+        buff_reward = 0.02 if raw_buff_time > 0 else 0.0
+        reward_val += buff_reward
+
+        # 5. 防止原地踏步：鼓励有效位移
+        movement_reward = 0.0
+        if self.last_hero_pos is not None:
+            dist_moved = np.sqrt(
+                (hero_pos["x"] - self.last_hero_pos["x"]) ** 2 + (hero_pos["z"] - self.last_hero_pos["z"]) ** 2)
+            # 如果位移极小（可能在撞墙或发呆），给予轻微惩罚
+            if dist_moved < 0.5:
+                movement_reward = -0.01
+            else:
+                movement_reward = 0.005  # 鼓励移动
+        reward_val += movement_reward
+
+        # 更新状态供下一帧使用
         self.last_min_monster_dist_norm = cur_min_dist_norm
+        self.last_hero_pos = hero_pos
+        self.last_flash_cd = raw_flash_cd
 
-        reward = [survive_reward + dist_shaping]
-
-        return feature, legal_action, reward
+        return feature, legal_action, [reward_val]

@@ -56,6 +56,13 @@ class Algorithm:
         old_value = torch.stack([f.value for f in list_sample_data]).to(self.device)
         reward_sum = torch.stack([f.reward_sum for f in list_sample_data]).to(self.device)
 
+        # === 新增优化代码：优势函数归一化 (Advantage Normalization) ===
+        # 在 Batch 维度计算均值和标准差，1e-8 是为了防止除以 0
+        adv_mean = advantage.mean()
+        adv_std = advantage.std()
+        advantage = (advantage - adv_mean) / (adv_std + 1e-8)
+        # ======================================================
+
         self.model.set_train_mode()
         self.optimizer.zero_grad()
 
@@ -67,7 +74,7 @@ class Algorithm:
             legal_action=legal_action,
             old_action=act,
             old_prob=old_prob,
-            advantage=advantage,
+            advantage=advantage,  # 此时传入的是归一化后的优势值
             old_value=old_value,
             reward_sum=reward_sum,
             reward=reward,
