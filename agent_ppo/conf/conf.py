@@ -13,21 +13,24 @@ Configuration for Gorge Chase PPO.
 
 class Config:
 
-    # Feature dimensions / 特征维度（共40维）
+    # Feature dimensions / 特征维度（共48维）
     FEATURES = [
+        1,
+        5,
+        5,
         4,
-        5,
-        5,
-        16,
+        4,
         8,
+        16,
         2,
+        3,
     ]
     FEATURE_SPLIT_SHAPE = FEATURES
     FEATURE_LEN = sum(FEATURE_SPLIT_SHAPE)
     DIM_OF_OBSERVATION = FEATURE_LEN
 
     # Action space / 动作空间：8个移动方向
-    ACTION_NUM = 8
+    ACTION_NUM = 16
 
     # Value head / 价值头：单头生存奖励
     VALUE_NUM = 1
